@@ -382,10 +382,9 @@ def init_db():
         for key, old in (("sender_name", "DericBI"), ("ai_pitch", ""), ("ai_pitch", OLD_DEFAULT_PITCH), ("ai_pitch", PREVIOUS_DEFAULT_PITCH), ("ai_pitch", PREVIOUS_DEFAULT_PITCH_2), ("sms_delay_sec", 4),
                          ("optout_suffix_sms", " Reply STOP to opt out.")):
             conn.execute("DELETE FROM settings WHERE key=? AND value=?", (key, json.dumps(old)))
-        # Let the database learn how the data is spread, so it picks the fastest index for each query. Done once; after that
-        # "optimize" refreshes it only when the data has changed a lot.
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_stat1'").fetchone():
-            conn.execute("ANALYZE")
+        # Planner statistics are deliberately NOT taken here: on a new or small database they would describe a nearly empty
+        # table and make SQLite plan for one row (see refresh_planner_stats, which takes them once the data is big).
+        # "optimize" only refreshes statistics that already exist.
         conn.execute("PRAGMA optimize")
         conn.commit()
     finally:
