@@ -161,6 +161,14 @@ CREATE TABLE IF NOT EXISTS ecosystem_alerts (
   PRIMARY KEY (system_url, alert_id)
 );
 
+-- Which of my leads came from which opted-in person in another system (their reference, never their account), so that a withdrawal finds the lead.
+CREATE TABLE IF NOT EXISTS ecosystem_leads (
+  system_url TEXT NOT NULL,
+  ref TEXT NOT NULL,
+  lead_id INTEGER NOT NULL,
+  PRIMARY KEY (system_url, ref)
+);
+
 CREATE TABLE IF NOT EXISTS ecosystem_links (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,

@@ -9,6 +9,7 @@ Contract "dericbi.ecosystem/1" (every field except contract, id and name is opti
     "role": "what it is, in a few words", "offers": ["capability", ...], "accepts": ["capability", ...], "health": "/api/health/" }
 Capabilities are plain strings such as "events.ingest" or "lead.capture"; any system may invent new ones.
 """
+import hashlib
 import json
 import re
 import secrets
@@ -193,6 +194,137 @@ def pull_alerts(key: str, get=None, card_get=None) -> dict:
     return out
 
 
+RENEWAL_FEED = "advisor.licences"
+QUIET_FEED = "advisor.quiet"
+STAGE_SAY = {"expiring": "runs out on {d} ({n} day{s} left)",
+             "grace": "ran out on {d}. They are in the {g} free grace days: full use, with a warning",
+             "read_only": "ran out on {d} and the grace days are over. They can read and export but not add data"}
+QUIET_SAY = {"stopped": "has recorded nothing since {d} ({n} days). Call to find out why before they drift away",
+             "never_started": "was set up on {d} ({n} days ago) and has not recorded anything yet. Offer help to get started"}
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _pull_list(feed: str, listkey: str, key: str, handle, get=None, card_get=None) -> dict:
+    """Ask each linked system that offers `feed` for its list (read with the same key as the alerts) and give each item to `handle(link, item, body)`, which
+    returns True when it made a new follow-up. Not paired yet is not an error. Nonsense answers are reported in words. Never raises."""
+    get = get or (lambda u, h: requests.get(u, timeout=10, allow_redirects=False, headers=h, stream=True))
+    out = {"at": now(), "ok": True, "new": 0, "say": ""}
+    if not key:
+        out["say"] = "Nothing to check yet"
+        return out
+    problems, reached = [], 0
+    for link in list_links():
+        card = read_card(link["url"], card_get)
+        path = ((card.get("card") or {}).get("feeds") or {}).get(feed) if card.get("ok") else None
+        if not path:
+            continue
+        try:
+            r = get(link["url"] + path, {"X-Advisor-Key": key, "Accept": "application/json"})
+            code = getattr(r, "status_code", 0)
+            if code in (401, 403, 404):    # not paired yet (or an older version without the feed)
+                continue
+            if code != 200:
+                problems.append(f"{link['name']} answered {code}")
+                continue
+            body = json.loads(_body_limited(r))
+            items = body.get(listkey)
+            if not isinstance(items, list):
+                raise ValueError("no list")
+        except Exception:   # noqa: BLE001  (any trouble is reported in words)
+            problems.append(f"Could not read {listkey} from {link['name']}")
+            continue
+        reached += 1
+        for x in items[:100]:
+            if isinstance(x, dict) and handle(link, x, body):
+                out["new"] += 1
+    out["ok"] = not problems
+    out["say"] = "; ".join(problems) if problems else (f"{out['new']} new" if out["new"] else ("Checked, nothing new" if reached else "No linked system offers this"))
+    return out
+
+
+def _lead_ref(x: dict) -> str:
+    ref = str(x.get("ref") or "")
+    return ref if re.fullmatch(r"[0-9a-f]{32}", ref) else ""
+
+
+def pull_renewals(key: str, get=None, card_get=None) -> dict:
+    """Paid licences that need a renewal conversation (feed "advisor.licences": running out within a week, in the grace days, or view-only): one follow-up per
+    stage on the matching lead, due today. A client who slides from expiring to grace to read-only gets three reminders; a renewal that moves the date out
+    starts fresh. Only a lead reference, a name, a stage and dates arrive."""
+    def handle(link, x, body):
+        ref, stage, expires = _lead_ref(x), str(x.get("stage") or ""), str(x.get("expires") or "")[:10]
+        if stage not in STAGE_SAY or not ref or not _DATE.fullmatch(expires):
+            return False
+        n = x.get("days_left") if isinstance(x.get("days_left"), int) else 0
+        grace = body.get("grace_days")
+        say = STAGE_SAY[stage].format(d=expires, n=n, s="" if n == 1 else "s", g=grace if isinstance(grace, int) else "")
+        name = str(x.get("business") or "")[:80]
+        event_id = "lic:" + hashlib.sha1(f"{ref}|{stage}|{expires}".encode()).hexdigest()
+        return _follow_up(link, event_id, ref, stage, "", "renewal", f"{link['name']} licence{' for ' + name if name else ''} {say}. Time to ask about the renewal.")
+    return _pull_list(RENEWAL_FEED, "licences", key, handle, get, card_get)
+
+
+def pull_quiet(key: str, get=None, card_get=None) -> dict:
+    """Paying clients who have gone quiet (feed "advisor.quiet", only for businesses that chose to share): one follow-up per quiet stretch on the matching lead,
+    due today. Only a lead reference, a name, a reason and dates arrive; never what the business recorded."""
+    def handle(link, x, body):
+        ref, reason, since = _lead_ref(x), str(x.get("reason") or ""), str(x.get("since") or "")[:10]
+        if reason not in QUIET_SAY or not ref or not _DATE.fullmatch(since):
+            return False
+        n = x.get("days_quiet") if isinstance(x.get("days_quiet"), int) else 0
+        name = str(x.get("business") or "")[:80]
+        event_id = "quiet:" + hashlib.sha1(f"{ref}|{reason}|{since}".encode()).hexdigest()
+        return _follow_up(link, event_id, ref, reason, "", "quiet", f"{link['name']}: {name or 'this client'} {QUIET_SAY[reason].format(d=since, n=n)}.")
+    return _pull_list(QUIET_FEED, "quiet", key, handle, get, card_get)
+
+
+SELLER_FEED = "advisor.sellers"
+_CONTACT_EMAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,120}\.[A-Za-z]{2,}$")
+_CONTACT_PHONE = re.compile(r"^\+?[0-9]{9,15}$")
+
+
+def pull_sellers(key: str, get=None, card_get=None) -> dict:
+    """People in another system who CHOSE to be contacted (feed "advisor.sellers", e.g. SokoFiti sellers who run a business) become leads, once each.
+    A person who later withdraws is marked do-not-contact on their lead the next time this runs. Only a reference, a business name, the contact the
+    person typed for this purpose and dates arrive. A withdrawal is never undone from here: if they opt in again, the lead is only told, so a
+    do-not-contact you set yourself stays until you clear it."""
+    import leads as L
+
+    def handle(link, x, body):
+        ref, name, since = _lead_ref(x), re.sub(r"\s+", " ", str(x.get("business") or "")).strip()[:80], str(x.get("since") or "")[:10]
+        if not ref or not name or not _DATE.fullmatch(since) or not isinstance(x.get("opted_in"), bool):
+            return False
+        opted = x["opted_in"]
+        contact = str(x.get("contact") or "").strip()
+        if opted and not (_CONTACT_EMAIL.fullmatch(contact) or _CONTACT_PHONE.fullmatch(contact)):
+            return False                                   # no usable contact: nobody to call, so no lead
+        event_id = f"seller-{'in' if opted else 'out'}:" + hashlib.sha1(f"{ref}|{since}".encode()).hexdigest()
+        with db.db() as conn:
+            if conn.execute("INSERT OR IGNORE INTO ecosystem_alerts (system_url, alert_id, seen_at) VALUES (?,?,?)", (link["url"], event_id, now())).rowcount == 0:
+                return False
+            known = conn.execute("SELECT lead_id FROM ecosystem_leads WHERE system_url=? AND ref=?", (link["url"], ref)).fetchone()
+            today = datetime.now().strftime("%Y-%m-%d")
+            if not opted:
+                if not known:
+                    return False                           # withdrew before ever becoming a lead
+                conn.execute("UPDATE leads SET do_not_contact=1, next_followup='', updated_at=? WHERE id=?", (now(), known["lead_id"]))
+                db.log_event(conn, known["lead_id"], "alert", f"{link['name']}: this person withdrew their choice to be contacted on {since}. Marked do not contact.")
+                return True
+            if known:
+                row = conn.execute("SELECT do_not_contact FROM leads WHERE id=?", (known["lead_id"],)).fetchone()
+                note = " Do not contact is still on; clear it on the lead if you want to reach them." if row and row["do_not_contact"] else ""
+                db.log_event(conn, known["lead_id"], "alert", f"{link['name']}: this person chose to be contacted again on {since}.{note}")
+                return True
+            data = {"name": name, "sector": "Online seller", "notes": f"Chose to be contacted by DericBI on {link['name']} ({since})."}
+            data["email" if "@" in contact else "phone"] = contact
+            res = L.add_lead(conn, data, source=link["name"], merge=True)
+            conn.execute("INSERT OR IGNORE INTO ecosystem_leads (system_url, ref, lead_id) VALUES (?,?,?)", (link["url"], ref, res["id"]))
+            conn.execute("UPDATE leads SET next_followup=? WHERE id=? AND (next_followup='' OR next_followup>?)", (today, res["id"], today))
+            db.log_event(conn, res["id"], "alert", f"{link['name']}: {'new lead, ' if res['created'] else 'already in your CRM, '}this person chose to be contacted by DericBI on {since}.")
+            return True
+    return _pull_list(SELLER_FEED, "sellers", key, handle, get, card_get)
+
+
 def _body_limited(r) -> bytes:
     raw = b""
     for chunk in r.iter_content(8192) if hasattr(r, "iter_content") else [r.content]:
@@ -202,8 +334,9 @@ def _body_limited(r) -> bytes:
     return raw
 
 
-def _follow_up(link: dict, alert_id: str, lead_uid: str, severity: str, headline: str) -> bool:
-    """One alert -> one follow-up, once. An alert for a lead this app does not have is skipped (and remembered, so it is not looked at again)."""
+def _follow_up(link: dict, alert_id: str, lead_uid: str, severity: str, headline: str, kind: str = "alert", text: str = "") -> bool:
+    """One alert -> one follow-up, once. An alert for a lead this app does not have is skipped (and remembered, so it is not looked at again).
+    `text` replaces the usual history line (the renewal reminders use it)."""
     with db.db() as conn:
         if conn.execute("INSERT OR IGNORE INTO ecosystem_alerts (system_url, alert_id, seen_at) VALUES (?,?,?)", (link["url"], alert_id, now())).rowcount == 0:
             return False
@@ -216,5 +349,5 @@ def _follow_up(link: dict, alert_id: str, lead_uid: str, severity: str, headline
         moved = f" (your follow-up of {planned} was brought forward)" if planned > today else ""
         if not planned or planned > today:
             conn.execute("UPDATE leads SET next_followup=? WHERE id=?", (today, lead["id"]))
-        db.log_event(conn, lead["id"], "alert", f"{link['name']}: {severity} alert, \"{headline}\". Time to call them.{moved}")
+        db.log_event(conn, lead["id"], kind, (text or f"{link['name']}: {severity} alert, \"{headline}\". Time to call them.") + moved)
         return True

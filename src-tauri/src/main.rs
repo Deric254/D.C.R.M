@@ -102,7 +102,11 @@ fn data_dir_hint() -> String {
 fn spawn_backend(port: u16) -> Result<Child, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = exe.parent().ok_or("cannot find the app folder")?.to_path_buf();
-    let bundled = dir.join(if cfg!(windows) { "dericbi-backend.exe" } else { "dericbi-backend" });
+    let exe_name = if cfg!(windows) { "dericbi-backend.exe" } else { "dericbi-backend" };
+    // Fast layout first: the engine shipped as a folder (`engine/`, built by build-installer-fast.bat) starts at
+    // once because nothing has to be unpacked. Otherwise the single-file engine next to the app, as before.
+    let folder = dir.join("engine").join(exe_name);
+    let bundled = if folder.exists() { folder } else { dir.join(exe_name) };
     let port_s = port.to_string();
     let parent_pid = std::process::id().to_string();
 

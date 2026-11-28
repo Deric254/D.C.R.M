@@ -23,6 +23,8 @@ import closer
 import config
 import db
 import ecosystem
+import brief
+import watch
 import enrich
 import grow
 import jobs
@@ -850,6 +852,22 @@ def create_app(port: int = config.DEFAULT_PORT, parent_pid=None) -> FastAPI:
         res = ecosystem.pull_alerts(db.get_settings().get("advisor_feed_key"))
         db.set_internal("eco_pull_last", res)
         return res
+
+    @app.get("/api/watch/today")
+    def watch_today(request: Request):
+        owner_only(request)
+        return watch.today()
+
+    @app.get("/api/brief")
+    def weekly_brief(request: Request):
+        owner_only(request)
+        with db.db() as conn:
+            return brief.build(conn)
+
+    @app.post("/api/watch/run")
+    def watch_run(request: Request):
+        owner_only(request)
+        return watch.run()
 
     @app.post("/api/ecosystem")
     def eco_add(request: Request, body: dict = Body(...)):

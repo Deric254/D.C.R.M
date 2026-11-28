@@ -61,3 +61,29 @@ Many businesses use the Business Reality Engine; their alerts are theirs. So not
 1. Quiet clients (no data for days) coming back as follow-ups, and anything flowing the other way.
 2. Shared fixture files so the Health Check page and BRE read messy files identically.
 Each will be off by default and use the cards to decide whether it applies.
+
+## The heartbeat (watch.py)
+
+Every 15 minutes the CRM reads the card of each linked system and looks for campaigns it paused by itself. A system counts as down after two failed looks in a row (a sleeping host wakes on the second); each incident is emailed once to the contact email in Settings, with the plain fix, and one note is sent when the system answers again. If the email cannot go, the alert is kept and retried, and it stays on `GET /api/watch/today` (owner only), which lists what needs you most important first. `POST /api/watch/run` checks now.
+
+It never resumes a campaign and never messages a lead or another system: a logged-out WhatsApp or a refused mail login needs you, and resuming by itself could get a number banned. A campaign that stops again after you pressed Resume counts as a new incident.
+
+The heartbeat also watches the website's lead form. Once a day (every 15 minutes while it is failing) it asks the site's own self-test (`/api/lead-check`, the same one as Grow, Content, Lead capture, Test) whether the settings are present and the mail login works. No test email is sent. Two failed looks in a row make one alert with the reason; one note follows when it works again. With no link or secret saved there is nothing to watch and nothing is reported. This checks what actually breaks (settings and mail login); it does not prove that a real submission reaches your inbox.
+
+## Renewal reminders (feed `advisor.licences`)
+
+A system that issues paid licences may offer the feed `advisor.licences` on its card. It is read with the same key as the alert feed and lists only the licences issued from one of your leads that need a renewal conversation: `expiring` (within 7 days), `grace` (the free grace days) or `read_only`. Each item is a lead reference, the business name, the stage and the dates; no business data. The CRM makes one follow-up per stage (due today, with the sentence in the lead's history), so a client who slides from expiring to grace to read-only gets three reminders, and a renewal that moves the date out starts fresh. The CRM sends nothing to the client by itself; the follow-up is for you to act on. BRE offers this feed. smePro, Pharmacy ERP and Instructor can offer it the same way when their licence code is updated.
+
+## Quiet clients (feed `advisor.quiet`)
+
+For businesses that switched on "Tell my DericBI advisor", BRE lists licensed clients that have recorded nothing for 14 days (`stopped`) or that have recorded nothing since they were set up more than 14 days ago (`never_started`). A future-dated record does not hide a silence; read-only licences are left to the renewal feed. The CRM makes one follow-up per quiet stretch (due today, with the number of days and what to ask), so a client who comes back and goes quiet again is raised again. Only a lead reference, a name, a reason and dates arrive; never what the business recorded. The business can switch it off at any moment.
+
+## People who chose to be contacted (feed `advisor.sellers`)
+
+A linked system (SokoFiti is the first) can offer people who explicitly chose to be contacted by DericBI, for example sellers who run a business. The CRM reads the list every 5 minutes with the same key as the other advisor feeds, and makes one lead per person (source = the linked system's name, sector "Online seller", first follow-up today, a history line saying they chose it). A person already in the CRM (same phone or email) is not duplicated; the existing lead is linked and told. Only a reference, a business name, the contact the person typed for this purpose and dates arrive. An item with no usable phone or email, a bad reference, a bad date or a flag that is not a real true/false is ignored.
+
+When the person withdraws, the lead is marked do not contact and its follow-up is cleared, once. If they choose again later the lead is only told: a do-not-contact stays until you clear it yourself, so a block you set is never undone by a feed. Nothing is ever sent to the linked system.
+
+## The weekly brief (brief.py)
+
+`GET /api/brief` (owner only) and a "This week" line on the Today page. It counts, from the messages the app really sent and the replies that really came back, how many businesses were reached in the last 7 days, how many answered for real (automatic answers, bounces and opt-outs are not interest; opt-outs are counted on their own), how many moved to a meeting or won, and what failed to send. Channels, sectors, towns and campaigns are compared only when at least 20 different businesses were reached, so two lucky replies never become advice; below that it says so in words. Advice is "send more" for a group replying at 1.5 times the overall rate or better, and "change the message or spend the time elsewhere" for one at half or worse (from 40 reached). The same text is emailed once a week, from Monday 07:00 on the first heartbeat after it, to the contact email; a failed email is tried again at the next look, and a week with nothing sent in it or the week before stays quiet.

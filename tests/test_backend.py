@@ -5149,6 +5149,349 @@ def serious_alerts_from_a_shared_feed_become_one_follow_up_each_and_only_with_th
         assert cl.post("/api/ecosystem/pull").json()["ok"] is True                                                 # with a key and no systems: nothing to do, no error
 
 
+@test
+def the_heartbeat_tells_you_once_when_a_system_goes_down_or_a_campaign_stops_and_never_loses_an_alert():
+    fresh()
+    import ecosystem, json, db, watch
+    with db.db() as c:   # other tests leave links and heartbeat state behind
+        c.execute("DELETE FROM ecosystem_links")
+        c.execute("DELETE FROM campaigns")
+        c.execute("DELETE FROM settings WHERE key LIKE 'watch_%'")
+    ecosystem.add_link("Engine", "https://bre.test")
+    class R:
+        def __init__(self, code, body=b""): self.status_code, self.content = code, body
+    up = {"on": True}
+    card = {"contract": "dericbi.ecosystem/1", "id": "bre", "name": "Engine"}
+    def get(u):
+        if not up["on"]:
+            raise ConnectionError("down")
+        return R(200, json.dumps(card).encode()) if u.endswith("/dericbi.json") else R(404)
+    sent, mail = [], {"ok": True}
+    def send(to, subject, body, s):
+        if not mail["ok"]:
+            raise RuntimeError("mail server refused the login")
+        sent.append((to, subject, body))
+    s = dict(db.get_settings(), contact_email="owner@test.example")
+    r = watch.run(s, get, send); assert r["say"] == "All well." and not sent                                       # healthy: no noise
+    up["on"] = False
+    r = watch.run(s, get, send); assert r["new"] == 0 and not sent                                                  # one failed look is not "down"
+    r = watch.run(s, get, send); assert r["new"] == 1 and r["emailed"] and len(sent) == 1, r                        # the second is, told once
+    assert sent[0][0] == "owner@test.example" and "Engine is not answering" in sent[0][2]
+    r = watch.run(s, get, send); assert r["new"] == 0 and len(sent) == 1                                            # still down: not told again
+    up["on"] = True
+    r = watch.run(s, get, send); assert r["new"] == 1 and "answering again" in sent[-1][2]                           # and one note when it is back
+    r = watch.run(s, get, send); assert r["new"] == 0 and len(sent) == 2
+    with db.db() as c:                                                                                              # a campaign the app stopped by itself
+        c.execute("INSERT INTO campaigns(name, channel, body, status, last_error, created_at) VALUES('Pharmacies','whatsapp','hi','paused','WhatsApp was logged out',?)", (now(),))
+        c.execute("INSERT INTO campaigns(name, channel, body, status, last_error, created_at) VALUES('By hand','email','hi','paused','',?)", (now(),))
+    mail["ok"] = False
+    r = watch.run(s, get, send)
+    assert r["new"] == 1 and not r["emailed"] and "waiting to be emailed" in r["say"] and "refused" in r["say"], r  # mail broken: kept, said so
+    assert watch.today()["unsent_alerts"] == 1
+    mail["ok"] = True
+    r = watch.run(s, get, send); assert r["emailed"] and r["new"] == 0 and watch.today()["unsent_alerts"] == 0       # retried, then cleared
+    body = sent[-1][2]; assert "Pharmacies" in body and "scanning the code" in body and "By hand" not in body        # a pause you pressed is not an incident
+    assert watch.run(s, get, send)["new"] == 0                                                                      # the same pause is told once
+    with db.db() as c:
+        C.set_campaign_status(c, c.execute("SELECT id FROM campaigns WHERE name='Pharmacies'").fetchone()["id"], "resume")
+        c.execute("UPDATE campaigns SET status='paused', last_error='WhatsApp was logged out' WHERE name='Pharmacies'")
+    assert watch.run(s, get, send)["new"] == 1                                                                      # stopped again after a resume: a new incident
+    t = watch.today()
+    assert t["action"]["kind"] == "paused" and "scan" in t["action"]["fix"] and t["numbers"]["campaigns_stopped"] == 1
+    ecosystem.remove_link(ecosystem.list_links()[0]["id"])
+    watch.run(s, get, send); assert watch.today()["systems"] == []                                                  # a removed link leaves no stale row
+    bad = watch.run(dict(s, contact_email=""), get, send)
+    assert isinstance(bad["say"], str)                                                                              # never raises, with or without an address
+
+
+@test
+def the_today_page_puts_what_needs_you_first_and_only_the_owner_can_see_it():
+    fresh()
+    import db, watch
+    with db.db() as c:
+        c.execute("DELETE FROM ecosystem_links")
+        c.execute("DELETE FROM campaigns")
+        c.execute("DELETE FROM settings WHERE key LIKE 'watch_%'")
+    with db.db() as c:
+        a = L.add_lead(c, {"name": "Due Shop", "town": "Nairobi", "phone": "0712 100 111"})["id"]
+        c.execute("UPDATE leads SET next_followup='2020-01-01' WHERE id=?", (a,))
+        b = L.add_lead(c, {"name": "Done Shop", "town": "Nairobi", "phone": "0712 100 222"})["id"]
+        c.execute("UPDATE leads SET next_followup='2020-01-01', status='won' WHERE id=?", (b,))                    # won: no follow-up
+    t = watch.today()
+    assert t["numbers"]["followups_due"] == 1 and t["numbers"]["new_leads_24h"] == 2 and t["action"]["kind"] == "followups"
+    with db.db() as c:
+        c.execute("UPDATE leads SET next_followup='' WHERE id=?", (a,))
+    assert watch.today()["action"]["kind"] == "none" and "Nothing needs you" in watch.today()["action"]["what"]
+    with AuthedClient(server.create_app(port=8772), base_url="http://127.0.0.1:8772") as cl:
+        rr = cl.get("/api/watch/today"); assert rr.status_code == 200 and "action" in rr.json(), rr.text[:300]
+        assert rr.json()["action"]["kind"] == "none", rr.text[:300]
+        assert cl.post("/api/watch/run").json()["say"]
+    with TestClient(server.create_app(port=8773), base_url="http://127.0.0.1:8773") as anon:
+        assert anon.get("/api/watch/today").status_code in (401, 403)
+
+
+@test
+def the_heartbeat_watches_the_website_lead_form_once_a_day_and_tells_you_only_when_it_really_breaks():
+    fresh()
+    import db, watch
+    with db.db() as c:
+        c.execute("DELETE FROM ecosystem_links")
+        c.execute("DELETE FROM campaigns")
+        c.execute("DELETE FROM settings WHERE key LIKE 'watch_%'")
+    class R:
+        def __init__(self, code, body): self.status_code, self._b = code, body
+        def json(self): return self._b
+    state = {"resp": R(200, {"ok": True, "mailLogin": "ok", "missing": [], "store": True, "advice": []}), "calls": 0}
+    def post(url, headers=None, json=None, timeout=None):
+        state["calls"] += 1
+        assert url == "https://site.test/api/lead-check" and headers["Authorization"] == "Bearer s3cret-s3cret-s3cret" and json == {"send": False}   # no test email is sent
+        return state["resp"]
+    sent = []
+    def send(to, subject, body, s): sent.append(body)
+    s = dict(db.get_settings(), contact_email="owner@test.example")
+    def again():   # a new day, or the next look while it is failing
+        row = db.get_internal("watch_leadpath"); row["t"] = 0; db.set_internal("watch_leadpath", row)
+    assert watch.run(s, post=post, send=send)["say"] == "All well." and state["calls"] == 0                    # no link and no secret saved: nothing to watch
+    s = dict(s, free_report_url="https://site.test/free-report", free_report_token="s3cret-s3cret-s3cret")
+    assert watch.run(s, post=post, send=send)["new"] == 0 and state["calls"] == 1                              # healthy: checked, quiet
+    assert watch.run(s, post=post, send=send)["new"] == 0 and state["calls"] == 1                              # and not asked again for a day
+    state["resp"] = R(200, {"ok": False, "mailLogin": "FAILED: 535 bad credentials", "missing": [], "advice": []})
+    again(); assert watch.run(s, post=post, send=send)["new"] == 0 and state["calls"] == 2                      # one failed look: not yet
+    assert watch.run(s, post=post, send=send)["new"] == 1 and "may not be taking leads" in sent[-1] and "535" in sent[-1]   # the second: told once, with the reason
+    assert watch.run(s, post=post, send=send)["new"] == 0 and len(sent) == 1                                    # still broken: not told again
+    assert watch.today()["action"]["kind"] == "leadpath" and "Lead capture" in watch.today()["action"]["fix"]
+    state["resp"] = R(200, {"ok": True, "mailLogin": "ok", "missing": [], "store": True, "advice": []})
+    assert watch.run(s, post=post, send=send)["new"] == 1 and "works again" in sent[-1]                          # looked at again at once, one note when fixed
+    assert watch.today()["action"]["kind"] == "none"
+    state["resp"] = R(404, {})
+    again(); watch.run(s, post=post, send=send); n = len(sent)
+    assert watch.run(s, post=post, send=send)["new"] == 1 and "lead-check function" in sent[-1] and len(sent) == n + 1      # an old site without the self-test is reported in words
+    def boom(*a, **k): raise ConnectionError("offline")
+    again(); assert isinstance(watch.run(s, post=boom, send=send)["say"], str)                                   # never raises
+
+
+@test
+def renewal_stages_from_a_linked_system_become_one_follow_up_each_and_nothing_else_is_trusted():
+    fresh()
+    import ecosystem, json, db
+    with db.db() as c:
+        c.execute("DELETE FROM ecosystem_links")
+        c.execute("DELETE FROM ecosystem_alerts")
+        lid = L.add_lead(c, {"name": "Paying Shop", "town": "Nairobi", "phone": "0712 300 111"})["id"]
+        c.execute("UPDATE leads SET status='won', next_followup='' WHERE id=?", (lid,))
+        uid = c.execute("SELECT uid FROM leads WHERE id=?", (lid,)).fetchone()["uid"]
+    ecosystem.add_link("Engine", "https://bre.test")
+    card = {"contract": "dericbi.ecosystem/1", "id": "bre", "name": "Engine", "feeds": {"advisor.licences": "/api/advisor/licences"}}
+    class R:
+        def __init__(self, code, body=b""): self.status_code, self.content = code, body
+    def card_get(u): return R(200, json.dumps(card).encode()) if u.endswith("/dericbi.json") else R(404)
+    feed = {"grace_days": 5, "licences": [{"ref": uid, "business": "Paying Shop", "stage": "expiring", "expires": "2026-12-03T10:00:00", "days_left": 3, "grace_days_left": 0},
+                                          {"ref": "0" * 32, "business": "Not mine", "stage": "expiring", "expires": "2026-12-03", "days_left": 3},
+                                          {"ref": uid, "business": "Odd", "stage": "free_for_all", "expires": "2026-12-03"},
+                                          {"ref": uid, "business": "Bad date", "stage": "grace", "expires": "soon"}]}
+    seen = []
+    def get(u, h):
+        seen.append((u, h.get("X-Advisor-Key")))
+        return R(200, json.dumps(feed).encode()) if h.get("X-Advisor-Key") == "right" else R(404)
+    assert ecosystem.pull_renewals("", get, card_get)["new"] == 0 and not seen                                        # no key: nothing is asked
+    assert ecosystem.pull_renewals("wrong", get, card_get)["ok"]                                                      # not paired: not an error
+    r = ecosystem.pull_renewals("right", get, card_get); assert r["ok"] and r["new"] == 1, r                        # unknown lead, unknown stage, bad date: ignored
+    assert seen[-1][0] == "https://bre.test/api/advisor/licences"
+    today = datetime.now().strftime("%Y-%m-%d")
+    with db.db() as c:
+        assert c.execute("SELECT next_followup FROM leads WHERE id=?", (lid,)).fetchone()["next_followup"] == today
+        ev = [e["detail"] for e in c.execute("SELECT detail FROM events WHERE lead_id=? AND kind='renewal'", (lid,))]
+    assert len(ev) == 1 and "Engine licence for Paying Shop runs out on 2026-12-03 (3 days left)" in ev[0] and "renewal" in ev[0], ev
+    assert ecosystem.pull_renewals("right", get, card_get)["new"] == 0                                                # the same stage again: not twice
+    feed["licences"][0].update(stage="grace", days_left=0, grace_days_left=4)
+    assert ecosystem.pull_renewals("right", get, card_get)["new"] == 1                                                # the next stage: a new reminder
+    feed["licences"][0].update(stage="read_only")
+    assert ecosystem.pull_renewals("right", get, card_get)["new"] == 1
+    feed["licences"][0].update(stage="expiring", expires="2027-01-02T10:00:00", days_left=2)                          # renewed, and it later runs out again: fresh reminder
+    assert ecosystem.pull_renewals("right", get, card_get)["new"] == 1
+    with db.db() as c:
+        say = [e["detail"] for e in c.execute("SELECT detail FROM events WHERE lead_id=? AND kind='renewal' ORDER BY id", (lid,))]
+    assert "5 free grace days" in say[1] and "read and export but not add data" in say[2], say
+    assert ecosystem.pull_renewals("right", lambda u, h: R(200, b"<html>"), card_get)["ok"] is False                 # nonsense is reported, never raised
+    assert ecosystem.pull_renewals("right", lambda u, h: (_ for _ in ()).throw(ConnectionError("down")), card_get)["ok"] is False
+    assert ecosystem.pull_renewals("right", get, lambda u: R(404))["say"] == "No linked system offers this"
+
+
+@test
+def a_quiet_paying_client_becomes_one_follow_up_per_quiet_stretch():
+    fresh()
+    import ecosystem, json, db
+    with db.db() as c:
+        c.execute("DELETE FROM ecosystem_links")
+        c.execute("DELETE FROM ecosystem_alerts")
+        lid = L.add_lead(c, {"name": "Quiet Shop", "town": "Nairobi", "phone": "0712 400 111"})["id"]
+        c.execute("UPDATE leads SET status='won', next_followup='' WHERE id=?", (lid,))
+        uid = c.execute("SELECT uid FROM leads WHERE id=?", (lid,)).fetchone()["uid"]
+    ecosystem.add_link("Engine", "https://bre.test")
+    card = {"contract": "dericbi.ecosystem/1", "id": "bre", "name": "Engine", "feeds": {"advisor.quiet": "/api/advisor/quiet"}}
+    class R:
+        def __init__(self, code, body=b""): self.status_code, self.content = code, body
+    def card_get(u): return R(200, json.dumps(card).encode()) if u.endswith("/dericbi.json") else R(404)
+    feed = {"quiet_days": 14, "quiet": [{"ref": uid, "business": "Quiet Shop", "reason": "stopped", "since": "2026-11-01", "days_quiet": 20},
+                                        {"ref": "f" * 32, "business": "Not mine", "reason": "stopped", "since": "2026-11-01", "days_quiet": 20},
+                                        {"ref": uid, "business": "Odd", "reason": "sulking", "since": "2026-11-01"},
+                                        {"ref": uid, "business": "Bad", "reason": "stopped", "since": "last week"}]}
+    def get(u, h): return R(200, json.dumps(feed).encode()) if h.get("X-Advisor-Key") == "right" else R(404)
+    assert ecosystem.pull_quiet("", get, card_get)["new"] == 0 and ecosystem.pull_quiet("wrong", get, card_get)["ok"]
+    r = ecosystem.pull_quiet("right", get, card_get); assert r["ok"] and r["new"] == 1, r
+    with db.db() as c:
+        assert c.execute("SELECT next_followup FROM leads WHERE id=?", (lid,)).fetchone()["next_followup"] == datetime.now().strftime("%Y-%m-%d")
+        ev = [e["detail"] for e in c.execute("SELECT detail FROM events WHERE lead_id=? AND kind='quiet'", (lid,))]
+    assert len(ev) == 1 and "Quiet Shop has recorded nothing since 2026-11-01 (20 days)" in ev[0] and "Call" in ev[0], ev
+    assert ecosystem.pull_quiet("right", get, card_get)["new"] == 0                                              # the same stretch: not twice
+    feed["quiet"][0].update(since="2026-12-10", days_quiet=15)                                                    # back, then quiet again: a new stretch
+    assert ecosystem.pull_quiet("right", get, card_get)["new"] == 1
+    feed["quiet"][0].update(reason="never_started", since="2026-10-01", days_quiet=50)
+    assert ecosystem.pull_quiet("right", get, card_get)["new"] == 1
+    with db.db() as c:
+        say = [e["detail"] for e in c.execute("SELECT detail FROM events WHERE lead_id=? AND kind='quiet' ORDER BY id", (lid,))]
+    assert "has not recorded anything yet" in say[2], say
+    assert ecosystem.pull_quiet("right", lambda u, h: R(200, b"<html>"), card_get)["ok"] is False
+    assert ecosystem.pull_quiet("right", get, lambda u: R(404))["say"] == "No linked system offers this"
+
+
+@test
+def a_seller_who_chose_to_be_contacted_becomes_one_lead_and_a_withdrawal_stops_all_contact():
+    fresh()
+    import ecosystem, json, db
+    from datetime import datetime
+    with db.db() as c:
+        c.execute("DELETE FROM ecosystem_links"); c.execute("DELETE FROM ecosystem_alerts"); c.execute("DELETE FROM ecosystem_leads"); c.execute("DELETE FROM leads")
+        known = L.add_lead(c, {"name": "Already Mine", "town": "Nairobi", "phone": "0712 500 222"})["id"]
+    ecosystem.add_link("SokoFiti", "https://soko.test")
+    card = {"contract": "dericbi.ecosystem/1", "id": "sokofiti", "name": "SokoFiti", "feeds": {"advisor.sellers": "/v1/feeds/sellers"}}
+    class R:
+        def __init__(self, code, body=b""): self.status_code, self.content = code, body
+    def card_get(u): return R(200, json.dumps(card).encode()) if u.endswith("/dericbi.json") else R(404)
+    A, B, C, D = "a" * 32, "b" * 32, "c" * 32, "d" * 32
+    feed = {"sellers": [
+        {"ref": A, "business": "Mama Shop", "contact": "+254712111222", "opted_in": True, "since": "2026-11-20"},
+        {"ref": B, "business": "Email Shop", "contact": "Ann@Shop.co.ke", "opted_in": True, "since": "2026-11-20"},
+        {"ref": C, "business": "Already Mine", "contact": "0712500222", "opted_in": True, "since": "2026-11-20"},
+        {"ref": D, "business": "No Contact", "contact": "", "opted_in": True, "since": "2026-11-20"},            # nobody to call: no lead
+        {"ref": "zz", "business": "Bad Ref", "contact": "0712999999", "opted_in": True, "since": "2026-11-20"},
+        {"ref": "e" * 32, "business": "Bad Flag", "contact": "0712888888", "opted_in": "yes", "since": "2026-11-20"},   # not a real yes/no
+        {"ref": "f" * 32, "business": "Bad Date", "contact": "0712777777", "opted_in": True, "since": "soon"},
+        {"ref": "1" * 32, "business": "Odd Contact", "contact": "call me", "opted_in": True, "since": "2026-11-20"},
+        {"ref": "2" * 32, "business": "Left Early", "contact": "", "opted_in": False, "since": "2026-11-20"}]}  # withdrew before ever becoming a lead
+    def get(u, h): return R(200, json.dumps(feed).encode()) if h.get("X-Advisor-Key") == "right" else R(404)
+    assert ecosystem.pull_sellers("", get, card_get)["new"] == 0 and ecosystem.pull_sellers("wrong", get, card_get)["new"] == 0
+    r = ecosystem.pull_sellers("right", get, card_get); assert r["ok"] and r["new"] == 3, r           # A, B and the one already in my CRM
+    today = datetime.now().strftime("%Y-%m-%d")
+    with db.db() as c:
+        assert c.execute("SELECT COUNT(*) FROM leads").fetchone()[0] == 3                               # Already Mine + 2 new: nothing created for the 6 refused rows
+        a = c.execute("SELECT * FROM leads WHERE name='Mama Shop'").fetchone()
+        assert a["source"] == "SokoFiti" and a["sector"] == "Online seller" and a["next_followup"] == today and a["do_not_contact"] == 0 and a["phone_norm"], dict(a)
+        assert c.execute("SELECT email FROM leads WHERE name='Email Shop'").fetchone()["email"] == "ann@shop.co.ke"
+        assert c.execute("SELECT COUNT(*) FROM ecosystem_leads WHERE lead_id=?", (known,)).fetchone()[0] == 1   # a copy of someone already mine is linked, not duplicated
+        ev = [e["detail"] for e in c.execute("SELECT detail FROM events WHERE lead_id=? AND kind='alert'", (known,))]
+        assert len(ev) == 1 and "already in your CRM" in ev[0], ev
+    assert ecosystem.pull_sellers("right", get, card_get)["new"] == 0                                    # the same list again: nothing twice
+    feed["sellers"][0].update(contact="", opted_in=False, since="2026-11-21")                            # Mama Shop withdraws
+    r = ecosystem.pull_sellers("right", get, card_get); assert r["new"] == 1, r
+    with db.db() as c:
+        a = c.execute("SELECT * FROM leads WHERE name='Mama Shop'").fetchone()
+        assert a["do_not_contact"] == 1 and a["next_followup"] == "", dict(a)
+        assert any("withdrew" in e["detail"] and "do not contact" in e["detail"] for e in c.execute("SELECT detail FROM events WHERE lead_id=?", (a["id"],)))
+    assert ecosystem.pull_sellers("right", get, card_get)["new"] == 0
+    feed["sellers"][0].update(contact="+254712111222", opted_in=True, since="2026-11-22")                # chooses again later
+    assert ecosystem.pull_sellers("right", get, card_get)["new"] == 1
+    with db.db() as c:
+        a = c.execute("SELECT * FROM leads WHERE name='Mama Shop'").fetchone()
+        assert a["do_not_contact"] == 1                                                                  # never cleared from here
+        assert any("chose to be contacted again" in e["detail"] and "still on" in e["detail"] for e in c.execute("SELECT detail FROM events WHERE lead_id=?", (a["id"],)))
+        assert c.execute("SELECT COUNT(*) FROM leads").fetchone()[0] == 3
+    assert ecosystem.pull_sellers("right", lambda u, h: R(200, b"<html>"), card_get)["ok"] is False
+    assert ecosystem.pull_sellers("right", get, lambda u: R(404))["say"] == "No linked system offers this"
+
+
+@test
+def the_weekly_brief_counts_only_real_sends_and_replies_and_never_gives_advice_from_a_handful():
+    fresh()
+    import brief, db, watch
+    from datetime import datetime
+    with db.db() as c:
+        for tbl in ("messages", "events", "campaigns"):
+            c.execute(f"DELETE FROM {tbl}")
+        c.execute("DELETE FROM leads")
+        c.execute("DELETE FROM settings WHERE key LIKE 'watch_%'")
+    nowdt = datetime(2026, 11, 23, 9, 0, 0)
+    n = [0]
+    def reach(c, sector, town, count, replied, warm=0, optout=0, auto=0, camp="", when="2026-11-20 10:00:00", fail=0):
+        cid = c.execute("INSERT INTO campaigns(name, channel, body, status, created_at) VALUES(?, 'email', 'hi', 'done', ?)", (camp or sector, when)).lastrowid
+        for i in range(count + fail):
+            n[0] += 1
+            lid = L.add_lead(c, {"name": f"{sector} {n[0]}", "town": town, "sector": sector, "phone": f"07{n[0]:08d}"})["id"]
+            ok = i < count
+            c.execute("INSERT INTO messages(lead_id, campaign_id, direction, channel, status, error, created_at, sent_at) VALUES(?,?,'out','email',?,?,?,?)",
+                      (lid, cid, "sent" if ok else "failed", "" if ok else "535 login refused", when, when if ok else None))
+            kind = None
+            if ok and i < replied: kind = "warm" if i < warm else "cold"
+            elif ok and i < replied + optout: kind = "optout"
+            elif ok and i < replied + optout + auto: kind = "auto"
+            if kind:
+                c.execute("INSERT INTO messages(lead_id, direction, channel, status, grade, created_at) VALUES(?, 'in', 'email', 'received', ?, '2026-11-21 08:00:00')", (lid, kind))
+    with db.db() as c:
+        reach(c, "Pharmacy", "Nairobi", 60, 18, warm=5, optout=2, auto=4)        # 18 real replies (the opt-outs and automatic answers do not count)
+        reach(c, "Hotel", "Nairobi", 60, 1, fail=3)
+        reach(c, "Salon", "Nairobi", 10, 6)                                       # too few to compare
+        reach(c, "Pharmacy", "Nairobi", 30, 3, when="2026-11-13 10:00:00")        # the week before
+        lead = c.execute("SELECT id FROM leads ORDER BY id LIMIT 1").fetchone()["id"]
+        db.log_event(c, lead, "status", "replied → meeting")
+        c.execute("UPDATE events SET ts='2026-11-21 09:00:00'")
+        c.execute("INSERT INTO events(lead_id, ts, kind, detail) VALUES(?, '2026-11-22 09:00:00', 'status', 'meeting → won')", (lead,))
+        c.execute("INSERT INTO events(lead_id, ts, kind, detail) VALUES(?, '2026-10-01 09:00:00', 'status', 'meeting → won')", (lead,))   # long ago: not this week
+        b = brief.build(c, nowdt)
+    t = b["this_week"]
+    assert t["reached"] == 130 and t["replied"] == 25 and t["warm"] == 5 and t["optouts"] == 2 and t["reply_rate"] == 19.2, t
+    assert b["last_week"]["reached"] == 30 and b["meetings"] == 1 and b["won"] == 1 and b["failed"] == 3, b
+    sectors = {g["name"]: g for g in b["groups"]["sector"]}
+    assert sectors["Pharmacy"]["ranked"] and sectors["Pharmacy"]["reply_rate"] == 30.0 and not sectors["Salon"]["ranked"]   # 6 of 10 is not advice
+    say = " ".join(x["say"] for x in b["lessons"])
+    assert "Pharmacy businesses: 18 of 60 replied (30.0%), against 19.2% overall. Send more there." in say, say
+    assert "Hotel businesses: only 1 of 60 replied" in say and "Salon" not in say, say
+    assert "3 messages failed to send (3× 535 login refused)" in say, say
+    assert sum(1 for x in b["lessons"] if x["kind"] != "trouble") <= brief.MAX_LESSONS and "Campaign" not in say   # a sector and its own campaign are one piece of advice
+    text = brief.as_text(b)
+    assert "Reached 130 businesses (up 100 on last week). 25 replied (19.2%)" in text and "2 asked not to be contacted" in text and "What to do:" in text, text
+    with db.db() as c:   # a thin week: no ranking, said in words
+        c.execute("DELETE FROM messages WHERE sent_at >= '2026-11-16'")
+        c.execute("DELETE FROM messages WHERE direction='in'")
+        reach(c, "Pharmacy", "Nairobi", 5, 4, camp="Tiny", when="2026-11-22 10:00:00")
+        thin = brief.build(c, nowdt)
+        assert thin["this_week"]["reached"] == 5 and "no advice on what works yet" in thin["say"] and not [x for x in thin["lessons"] if x["kind"] != "trouble"], thin
+        c.execute("DELETE FROM messages")
+        assert "Nothing was sent this week" in brief.build(c, nowdt)["say"]
+    # emailed once a week, from Monday 07:00; an email that cannot go is tried again; a week with nothing in it stays quiet
+    with db.db() as c:
+        reach(c, "Pharmacy", "Nairobi", 25, 5, camp="Again", when="2026-11-20 10:00:00")
+    sent, mail = [], {"ok": True}
+    def send(to, subject, body, s):
+        if not mail["ok"]: raise RuntimeError("login refused")
+        sent.append((to, subject, body))
+    s = dict(db.get_settings(), contact_email="owner@test.example")
+    assert watch.weekly_brief(s, send, datetime(2026, 11, 23, 6, 59)) == "" and not sent                      # Monday before 07:00
+    mail["ok"] = False
+    assert "could not be emailed: login refused" in watch.weekly_brief(s, send, datetime(2026, 11, 23, 7, 5)) and not sent
+    mail["ok"] = True
+    assert watch.weekly_brief(s, send, datetime(2026, 11, 23, 7, 20)) == "Weekly brief emailed." and len(sent) == 1       # tried again, then sent
+    assert sent[0][0] == "owner@test.example" and "Reached 25 businesses" in sent[0][2]
+    assert watch.weekly_brief(s, send, datetime(2026, 11, 24, 9, 0)) == "" and len(sent) == 1                  # once per week
+    with db.db() as c:
+        c.execute("DELETE FROM messages")
+    assert watch.weekly_brief(s, send, datetime(2026, 11, 30, 8, 0)) == "" and len(sent) == 1                  # a week with nothing: quiet, no empty email
+    assert watch.today()["week"]["reached"] == 0
+    with AuthedClient(server.create_app(port=8774), base_url="http://127.0.0.1:8774") as cl:
+        r = cl.get("/api/brief"); assert r.status_code == 200 and "lessons" in r.json() and r.json()["min_group"] == 20
+    with TestClient(server.create_app(port=8775), base_url="http://127.0.0.1:8775") as anon:
+        assert anon.get("/api/brief").status_code in (401, 403)
+
+
 if __name__ == "__main__":
     SMTP.stop()
     PHONE.shutdown()

@@ -31,6 +31,7 @@ import ai
 import backup
 import db
 import ecosystem
+import watch
 import jobs
 import leads as L
 import library
@@ -455,6 +456,7 @@ def set_campaign_status(conn, cid: int, action: str):
         conn.execute("UPDATE campaigns SET status='paused' WHERE id=?", (cid,))
     elif action == "resume" and c["status"] == "paused":
         conn.execute("UPDATE campaigns SET status='running', last_error='' WHERE id=?", (cid,))
+        watch.note_resume(conn, cid)
         if c["channel"] in ("whatsapp", "auto"):
             wa_clear_hold(conn)   # you decided to go on: WhatsApp tries again now
         if "emails bounced" in (c["last_error"] or ""):   # it was the bounce brake that paused it: I know, go on (for a day)
@@ -1466,6 +1468,7 @@ class Sender(threading.Thread):
         self.next_ok = {ch: 0.0 for ch in AUTO_CHANNELS}
         self.last_release = 0.0
         self.last_eco = 0.0
+        self.last_watch = 0.0
         self.last_wa_spawn = 0.0
         self.wa_job = None       # the WhatsApp worker started last
         self.wa_crashes = 0      # workers in a row that died without a word
@@ -1528,6 +1531,15 @@ class Sender(threading.Thread):
             self.last_eco = time.time()
             try:
                 db.set_internal("eco_pull_last", ecosystem.pull_alerts(s["advisor_feed_key"]))
+                db.set_internal("eco_renewals_last", ecosystem.pull_renewals(s["advisor_feed_key"]))
+                db.set_internal("eco_quiet_last", ecosystem.pull_quiet(s["advisor_feed_key"]))
+                db.set_internal("eco_sellers_last", ecosystem.pull_sellers(s["advisor_feed_key"]))
+            except Exception:
+                traceback.print_exc()
+        if time.time() - self.last_watch >= watch.CHECK_EVERY:   # the heartbeat: systems that stopped answering, campaigns that stopped by themselves
+            self.last_watch = time.time()
+            try:
+                watch.run(s)
             except Exception:
                 traceback.print_exc()
         waits, sent_any, pending = [], False, False

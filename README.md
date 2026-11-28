@@ -129,6 +129,8 @@ The tests keep it that way: they check the new queries give exactly the old answ
 
 **Not changed, and the biggest remaining cost on a very slow computer:** the installer packs the engine as one file that includes Playwright, so every launch first unpacks well over 100 MB into a temporary folder, which on a slow disk with antivirus scanning can take many seconds before the app opens. The cure is to build the engine as a folder (`pyinstaller --onedir`) and ship that folder with the app, which also needs a change to how the Tauri shell finds and starts it (`src-tauri/src/main.rs` and `tauri.conf.json`). That can only be built and tested on Windows, so it was not changed blind. Until then, keeping the app open instead of closing and reopening it avoids the cost.
 
+**Now prepared, still to be tried on Windows:** the app starts the engine from an `engine` folder next to it when one exists, and from the single file otherwise. `build-installer-fast.bat` builds the folder version (`src-tauri/tauri.folder.conf.json` ships it). Build it once on a Windows PC, install it, and compare the opening time. If it fails, keep using `build-installer.bat`; nothing else changed.
+
 ## Local use
 
 Building the installer on your own PC needs Python, Node.js, Rust and the **Visual Studio Build Tools** (workload “Desktop development with C++”). GitHub builds it for you on every push, so you only need these to build locally.
